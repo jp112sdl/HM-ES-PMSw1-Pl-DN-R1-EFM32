@@ -94,7 +94,7 @@ typedef struct {
   uint32_t Power     = 0;
   uint16_t Current   = 0;
   uint16_t Voltage   = 0;
-  uint8_t  Frequency = 0;
+  uint8_t  Frequency = 0;   // Zweierkomplement: (f - 50 Hz) * 100
 } energyMeterValues;
 
 energyMeterValues actualValues ;
@@ -239,7 +239,10 @@ class PowerMeterChannel : public Channel<Hal, MeasureList1, EmptyList, List4, PE
       }
 
       if ((txThresholdCurrent   > 0) && (abs((int)(actualValues.Current   - lastValues.Current)  ) >= (int)txThresholdCurrent))   msgType = AS_MESSAGE_POWER_EVENT;
-      if ((txThresholdFrequency > 0) && (abs((int)(actualValues.Frequency - lastValues.Frequency)) >= (int)txThresholdFrequency)) msgType = AS_MESSAGE_POWER_EVENT;
+      // Frequency haelt ein Zweierkomplement-Byte, also vor dem Vergleich als
+      // int8_t lesen - sonst wird aus -10 die 246 und jeder Nulldurchgang bei
+      // 50,00 Hz loest ein Event aus.
+      if ((txThresholdFrequency > 0) && (abs((int)(int8_t)actualValues.Frequency - (int)(int8_t)lastValues.Frequency) >= (int)txThresholdFrequency)) msgType = AS_MESSAGE_POWER_EVENT;
       if ((txThresholdPower     > 0) && (abs((int)(actualValues.Power     - lastValues.Power)    ) >= (int)txThresholdPower))     msgType = AS_MESSAGE_POWER_EVENT;
       if ((txThresholdVoltage   > 0) && (abs((int)(actualValues.Voltage   - lastValues.Voltage)  ) >= (int)txThresholdVoltage))   msgType = AS_MESSAGE_POWER_EVENT;
 
@@ -468,14 +471,17 @@ class MixDevice : public ChannelDevice<Hal, VirtBaseChannel<Hal, PMSw1List0>, 6,
           }
 
           if (avgCounter < averaging) {
-            static double lastFreqHz = 0.0;
+            static double lastFreqHz = 50.0;   // bis zur ersten gueltigen Messung
 
             uint32_t status0 = cs5490.readRawRegister(CS5490::STATUS0);
 
             // FUP = Epsilon (Netzfrequenz) aktualisiert
             if (status0 & STATUS0_FUP) {
               cs5490.writeRawRegister(CS5490::STATUS0, STATUS0_FUP);
-              lastFreqHz = (double)cs5490.readRegister(CS5490::EPSILON) * OWR;
+              double f = (double)cs5490.readRegister(CS5490::EPSILON) * OWR;
+              // Waehrend TSETTLE liefert Epsilon Unsinn - im Mitschnitt stand dort
+              // 0x00888E, also 16,7 Hz. Solche Werte nicht in den Mittelwert ziehen.
+              if (f > 45.0 && f < 65.0) lastFreqHz = f;
             }
 
             // DRDY = neue Low-Rate-Ergebnisse (P_AVG / I_RMS / V_RMS)
@@ -493,7 +499,7 @@ class MixDevice : public ChannelDevice<Hal, VirtBaseChannel<Hal, PMSw1List0>, 6,
               Voltage   += (uint32_t)(V * 10.0   + 0.5);   // 0,1 V
               Current   += (uint32_t)(I * 1000.0 + 0.5);   // mA
               Power     += (uint32_t)(P * 100.0  + 0.5);   // 0,01 W
-              Frequency += (uint32_t)(lastFreqHz + 0.5);   // Hz
+              Frequency += (uint32_t)(lastFreqHz * 100.0 + 0.5);   // 0,01 Hz, absolut
 
               // Energie ueber die tatsaechlich verstrichene Zeit integrieren, nicht
               // ueber CS5490_MEASURE_INTERVAL - sonst laeuft der Zaehler mit jedem
@@ -513,8 +519,15 @@ class MixDevice : public ChannelDevice<Hal, VirtBaseChannel<Hal, PMSw1List0>, 6,
           } else {
             actualValues.Power   = relayOn() ? (Power / averaging) : 0;
             actualValues.Voltage = (Voltage / averaging);
-            actualValues.Frequency = (Frequency / averaging);
             actualValues.Current = relayOn() ? (Current / averaging) : 0;
+
+            // Das Telegramm uebertraegt nicht die Frequenz, sondern die Abweichung
+            // von 50 Hz in 0,01-Hz-Schritten als Zweierkomplement-Byte.
+            // -128..127 entspricht 48,72..51,27 Hz.
+            int32_t freqDev = (int32_t)(Frequency / averaging) - 5000;
+            if (freqDev >  127) freqDev =  127;
+            if (freqDev < -128) freqDev = -128;
+            actualValues.Frequency = (uint8_t)(int8_t)freqDev;
             resetAverageCounting = true;
 
           }
